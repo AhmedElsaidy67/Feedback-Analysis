@@ -3,9 +3,10 @@ import streamlit as st
 from shared_utils import load_master_roster, save_master_roster
 import report_feedback
 import report_searching_accuracy
+import report_video_sharing
 
 st.set_page_config(
-    page_title="Smart Feedback & Searching Accuracy Hub",
+    page_title="Smart Knowledge Operations Hub",
     layout="wide",
     page_icon="⚡"
 )
@@ -18,6 +19,7 @@ agents_df, hc_df = load_master_roster()
 REPORTS_REGISTRY = {
     "⚡ 1. Feedback Analysis Report": report_feedback.render_report,
     "🔍 2. Searching Accuracy Report": report_searching_accuracy.render_report,
+    "🎬 3. Video Sharing & Adoption Report": report_video_sharing.render_report,
     # Future reports can be registered here easily:
     # "📊 3. New Report Name": report_new_module.render_report,
 }
