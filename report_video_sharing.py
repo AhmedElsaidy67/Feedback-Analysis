@@ -64,6 +64,16 @@ COUNTRY_NORM_MAP = {
 DEFAULT_MEA_COUNTRIES = ["Egypt", "South Africa", "Saudi Arabia", "UAE", "Kuwait", "Qatar"]
 DEFAULT_CAIRO_SITES = ["Etisal Cairo", "HUAWEI-EG"]
 
+# Teams matching these keywords do not directly handle customers and are excluded by default
+NON_CUSTOMER_LOB_KEYWORDS = [
+    "quality", "qa", "training", "trainer", "supervisor", "wfm", "workforce", "admin", "management"
+]
+
+
+def is_non_customer_facing_lob(lob_name):
+    s = str(lob_name).strip().lower()
+    return any(k in s for k in NON_CUSTOMER_LOB_KEYWORDS)
+
 
 def normalize_country(val):
     if pd.isna(val):
@@ -113,13 +123,19 @@ def parse_rating_score(val):
 
 
 def score_to_label(score):
+    if pd.isna(score):
+        return "No Response"
+    try:
+        sc = int(score)
+    except Exception:
+        return "No Response"
     return {
         5: "5 - Very Satisfied",
         4: "4 - Satisfied",
         3: "3 - Normal",
         2: "2 - Unsatisfactory",
         1: "1 - Very Unsatisfied",
-    }.get(score, "No Response")
+    }.get(sc, "No Response")
 
 
 def classify_solved(val):
@@ -265,36 +281,52 @@ def _read_uploaded_table(uploaded_file, mode="generic"):
     return pd.read_excel(xls, sheet_name=chosen), chosen
 
 
+def _obj_series(values, index):
+    """Creates an explicit object-dtype Series compatible with Pandas 2.x and Pandas 3.0+."""
+    return pd.Series(list(values), index=index, dtype="object")
+
+
+def _merge_obj_col(df, mask, col_name, key_series, lookup_map):
+    """Safely updates an object-dtype column for masked rows without triggering Pandas 3.0 LossySetitemError."""
+    if not mask.any():
+        return
+    mapped = key_series.loc[mask].map(lookup_map).astype("object")
+    existing = df.loc[mask, col_name].astype("object")
+    merged_vals = [m if pd.notna(m) else e for m, e in zip(mapped.tolist(), existing.tolist())]
+    df.loc[mask, col_name] = merged_vals
+
+
 def merge_satisfaction_sources(df_det, df_cc=None, df_hoss=None, effective_only=True):
     """
     Merges Voice/Hotline (Online Service Ticket Details / CCDesk) and Online/Chat
     (Chat Tagging + FCR & C-SAT / Hoss) raw satisfaction tables onto the Video Detail sheet
     using case-insensitive normalized Work Order Number / Conversation ID.
-    Falls back to any pre-existing Satisfaction / Solved columns inside the Video Detail sheet.
+    Fully Pandas 2.x & Pandas 3.0+ dtype-safe.
     """
     df = df_det.copy()
+    n_rows = len(df)
     wo_col = _find_col(df.columns, ["Work Order Number", "工单号", "ON Number", "Order No."])
     df["WO_Key"] = df[wo_col].astype(str).str.strip() if wo_col else ""
     df["WO_Key_U"] = df["WO_Key"].str.upper()
 
-    # Existing fallback columns inside detail sheet
+    # Existing fallback columns inside detail sheet (always initialized as explicit object dtype!)
     orig_sat_col = _find_col(df.columns, ["Satisfaction", "Sat.of Finally Hotline", "C-Sat", "CSAT", "满意度"])
     orig_sol_col = _find_col(df.columns, ["Solved or not", "Resolved or Not", "Problem solve or not", "FCR", "是否解决"])
 
-    df["Sat_Raw_Final"] = df[orig_sat_col] if orig_sat_col else np.nan
-    df["Solved_Raw_Final"] = df[orig_sol_col] if orig_sol_col else np.nan
-    df["Skill_Group_Hoss"] = np.nan
-    df["Chat_Platform"] = np.nan
-    df["Voice_Source_Channel"] = np.nan
-    df["Survey_Effective"] = ""
-    df["Dissat_Reason"] = np.nan
+    df["Sat_Raw_Final"] = _obj_series(df[orig_sat_col].tolist(), df.index) if orig_sat_col else _obj_series([None] * n_rows, df.index)
+    df["Solved_Raw_Final"] = _obj_series(df[orig_sol_col].tolist(), df.index) if orig_sol_col else _obj_series([None] * n_rows, df.index)
+    df["Skill_Group_Hoss"] = _obj_series([None] * n_rows, df.index)
+    df["Chat_Platform"] = _obj_series([None] * n_rows, df.index)
+    df["Voice_Source_Channel"] = _obj_series([None] * n_rows, df.index)
+    df["Survey_Effective"] = _obj_series([""] * n_rows, df.index)
+    df["Dissat_Reason"] = _obj_series([None] * n_rows, df.index)
 
     orig_has_val = (
         df["Sat_Raw_Final"].apply(parse_rating_score).notna()
         | (df["Solved_Raw_Final"].apply(classify_solved) != "No Response")
     )
-    df["Survey_Matched"] = orig_has_val
-    df["Match_Source"] = np.where(orig_has_val, "Detail Sheet", "Unmatched")
+    df["Survey_Matched"] = orig_has_val.astype(bool)
+    df["Match_Source"] = _obj_series(["Detail Sheet" if v else "Unmatched" for v in orig_has_val.tolist()], df.index)
 
     # --------------------------------------------------------------------------
     # 1. Merge Voice / Hotline Sheet (Online Service Ticket Details / CCDesk)
@@ -318,51 +350,56 @@ def merge_satisfaction_sources(df_det, df_cc=None, df_hoss=None, effective_only=
             cc["_key_u"] = cc[cc_id_col].astype(str).str.strip().str.upper()
             cc["_eff_str"] = cc[cc_eff_col].astype(str).str.strip().str.upper() if cc_eff_col else ""
 
-            cc["_sat_score"] = cc[cc_sat_col].apply(parse_rating_score) if cc_sat_col else None
-            cc["_sol_cat"] = cc[cc_sol_col].apply(classify_solved) if cc_sol_col else "No Response"
+            sat_scores = [parse_rating_score(v) for v in cc[cc_sat_col].tolist()] if cc_sat_col else [None] * len(cc)
+            sol_cats = [classify_solved(v) for v in cc[cc_sol_col].tolist()] if cc_sol_col else ["No Response"] * len(cc)
 
             if effective_only and cc_eff_col:
-                non_eff_mask = cc["_eff_str"].isin(["N", "NO", "FALSE", "0"])
-                cc.loc[non_eff_mask, "_sat_score"] = None
-                cc.loc[non_eff_mask, "_sol_cat"] = "No Response"
+                eff_list = cc["_eff_str"].tolist()
+                for i, ev in enumerate(eff_list):
+                    if ev in ("N", "NO", "FALSE", "0"):
+                        sat_scores[i] = None
+                        sol_cats[i] = "No Response"
 
-            cc["_sat_valid_raw"] = np.where(cc["_sat_score"].notna(), cc[cc_sat_col] if cc_sat_col else np.nan, np.nan)
-            cc["_sol_valid_raw"] = np.where(cc["_sol_cat"] != "No Response", cc[cc_sol_col] if cc_sol_col else np.nan, np.nan)
+            cc["_sat_score"] = _obj_series(sat_scores, cc.index)
+            cc["_sol_cat"] = _obj_series(sol_cats, cc.index)
 
-            cc["_rank"] = (
-                cc["_sat_score"].notna().astype(int) * 4
-                + (cc["_sol_cat"] != "No Response").astype(int) * 2
-                + (cc["_eff_str"] == "Y").astype(int)
-            )
+            raw_sat_list = cc[cc_sat_col].tolist() if cc_sat_col else [None] * len(cc)
+            raw_sol_list = cc[cc_sol_col].tolist() if cc_sol_col else [None] * len(cc)
+            cc["_sat_valid_raw"] = _obj_series([r if s is not None else None for r, s in zip(raw_sat_list, sat_scores)], cc.index)
+            cc["_sol_valid_raw"] = _obj_series([r if c != "No Response" else None for r, c in zip(raw_sol_list, sol_cats)], cc.index)
+
+            cc["_rank"] = [
+                (4 if s is not None else 0) + (2 if c != "No Response" else 0) + (1 if e == "Y" else 0)
+                for s, c, e in zip(sat_scores, sol_cats, cc["_eff_str"].tolist())
+            ]
             cc_dedup = cc.sort_values("_rank", ascending=False).drop_duplicates(subset=["_key_u"])
 
-            matched_cc_keys = set(cc_dedup["_key_u"].dropna())
+            matched_cc_keys = set(cc_dedup["_key_u"].dropna().tolist())
             hot_mask = df["Channel"].isin(["Hotline", "Other"]) & df["WO_Key_U"].isin(matched_cc_keys)
 
-            df.loc[hot_mask, "Survey_Matched"] = True
-            df.loc[hot_mask, "Match_Source"] = "Hotline Sheet (ON)"
+            if hot_mask.any():
+                df.loc[hot_mask, "Survey_Matched"] = True
+                df.loc[hot_mask, "Match_Source"] = "Hotline Sheet (ON)"
 
-            if cc_sat_col:
-                sat_map = dict(zip(cc_dedup["_key_u"], cc_dedup["_sat_valid_raw"]))
-                mapped_cc_sat = df.loc[hot_mask, "WO_Key_U"].map(sat_map)
-                df.loc[hot_mask, "Sat_Raw_Final"] = mapped_cc_sat.combine_first(df.loc[hot_mask, "Sat_Raw_Final"])
-            if cc_sol_col:
-                sol_map = dict(zip(cc_dedup["_key_u"], cc_dedup["_sol_valid_raw"]))
-                mapped_cc_sol = df.loc[hot_mask, "WO_Key_U"].map(sol_map)
-                df.loc[hot_mask, "Solved_Raw_Final"] = mapped_cc_sol.combine_first(df.loc[hot_mask, "Solved_Raw_Final"])
-            if cc_eff_col:
-                eff_map = dict(zip(cc_dedup["_key_u"], cc_dedup["_eff_str"]))
-                df.loc[hot_mask, "Survey_Effective"] = df.loc[hot_mask, "WO_Key_U"].map(eff_map).fillna("")
-            if cc_src_col:
-                src_map = dict(zip(cc_dedup["_key_u"], cc_dedup[cc_src_col]))
-                df.loc[hot_mask, "Voice_Source_Channel"] = df.loc[hot_mask, "WO_Key_U"].map(src_map)
-            if cc_rsn_col:
-                def _clean_rsn(v):
-                    if pd.isna(v) or str(v).strip().lower() in ["", "source is null", "snull", "none", "nan"]:
-                        return np.nan
-                    return str(v).strip()
-                rsn_map = dict(zip(cc_dedup["_key_u"], cc_dedup[cc_rsn_col].apply(_clean_rsn)))
-                df.loc[hot_mask, "Dissat_Reason"] = df.loc[hot_mask, "WO_Key_U"].map(rsn_map)
+                if cc_sat_col:
+                    sat_map = dict(zip(cc_dedup["_key_u"], cc_dedup["_sat_valid_raw"]))
+                    _merge_obj_col(df, hot_mask, "Sat_Raw_Final", df["WO_Key_U"], sat_map)
+                if cc_sol_col:
+                    sol_map = dict(zip(cc_dedup["_key_u"], cc_dedup["_sol_valid_raw"]))
+                    _merge_obj_col(df, hot_mask, "Solved_Raw_Final", df["WO_Key_U"], sol_map)
+                if cc_eff_col:
+                    eff_map = dict(zip(cc_dedup["_key_u"], cc_dedup["_eff_str"]))
+                    df.loc[hot_mask, "Survey_Effective"] = [eff_map.get(k, "") or "" for k in df.loc[hot_mask, "WO_Key_U"].tolist()]
+                if cc_src_col:
+                    src_map = dict(zip(cc_dedup["_key_u"], cc_dedup[cc_src_col]))
+                    _merge_obj_col(df, hot_mask, "Voice_Source_Channel", df["WO_Key_U"], src_map)
+                if cc_rsn_col:
+                    def _clean_rsn(v):
+                        if pd.isna(v) or str(v).strip().lower() in ["", "source is null", "snull", "none", "nan"]:
+                            return None
+                        return str(v).strip()
+                    rsn_map = dict(zip(cc_dedup["_key_u"], [_clean_rsn(v) for v in cc_dedup[cc_rsn_col].tolist()]))
+                    _merge_obj_col(df, hot_mask, "Dissat_Reason", df["WO_Key_U"], rsn_map)
 
     # --------------------------------------------------------------------------
     # 2. Merge Online / Chat Sheet (Chat Tagging + FCR & C-SAT / Hoss)
@@ -377,43 +414,44 @@ def merge_satisfaction_sources(df_det, df_cc=None, df_hoss=None, effective_only=
 
         if hs_id_col and (hs_sat_col or hs_sol_col):
             hs["_key_u"] = hs[hs_id_col].astype(str).str.strip().str.upper()
-            hs["_sat_score"] = hs[hs_sat_col].apply(parse_rating_score) if hs_sat_col else None
-            hs["_sol_cat"] = hs[hs_sol_col].apply(classify_solved) if hs_sol_col else "No Response"
 
-            hs["_sat_valid_raw"] = np.where(hs["_sat_score"].notna(), hs[hs_sat_col] if hs_sat_col else np.nan, np.nan)
-            hs["_sol_valid_raw"] = np.where(hs["_sol_cat"] != "No Response", hs[hs_sol_col] if hs_sol_col else np.nan, np.nan)
+            sat_scores = [parse_rating_score(v) for v in hs[hs_sat_col].tolist()] if hs_sat_col else [None] * len(hs)
+            sol_cats = [classify_solved(v) for v in hs[hs_sol_col].tolist()] if hs_sol_col else ["No Response"] * len(hs)
 
-            hs["_rank"] = (
-                hs["_sat_score"].notna().astype(int) * 4
-                + (hs["_sol_cat"] != "No Response").astype(int) * 2
-                + hs["_sat_score"].fillna(0).astype(float) * 0.1
-            )
+            raw_sat_list = hs[hs_sat_col].tolist() if hs_sat_col else [None] * len(hs)
+            raw_sol_list = hs[hs_sol_col].tolist() if hs_sol_col else [None] * len(hs)
+            hs["_sat_valid_raw"] = _obj_series([r if s is not None else None for r, s in zip(raw_sat_list, sat_scores)], hs.index)
+            hs["_sol_valid_raw"] = _obj_series([r if c != "No Response" else None for r, c in zip(raw_sol_list, sol_cats)], hs.index)
+
+            hs["_rank"] = [
+                (4 if s is not None else 0) + (2 if c != "No Response" else 0) + (float(s) * 0.1 if s is not None else 0.0)
+                for s, c in zip(sat_scores, sol_cats)
+            ]
             hs_dedup = hs.sort_values("_rank", ascending=False).drop_duplicates(subset=["_key_u"])
 
-            matched_hs_keys = set(hs_dedup["_key_u"].dropna())
+            matched_hs_keys = set(hs_dedup["_key_u"].dropna().tolist())
             onl_mask = df["Channel"].isin(["Online", "Other"]) & df["WO_Key_U"].isin(matched_hs_keys)
 
-            df.loc[onl_mask, "Survey_Matched"] = True
-            df.loc[onl_mask, "Match_Source"] = "Chat Sheet (Conv ID)"
+            if onl_mask.any():
+                df.loc[onl_mask, "Survey_Matched"] = True
+                df.loc[onl_mask, "Match_Source"] = "Chat Sheet (Conv ID)"
 
-            if hs_sat_col:
-                sat_map = dict(zip(hs_dedup["_key_u"], hs_dedup["_sat_valid_raw"]))
-                mapped_hs_sat = df.loc[onl_mask, "WO_Key_U"].map(sat_map)
-                df.loc[onl_mask, "Sat_Raw_Final"] = mapped_hs_sat.combine_first(df.loc[onl_mask, "Sat_Raw_Final"])
-            if hs_sol_col:
-                sol_map = dict(zip(hs_dedup["_key_u"], hs_dedup["_sol_valid_raw"]))
-                mapped_hs_sol = df.loc[onl_mask, "WO_Key_U"].map(sol_map)
-                df.loc[onl_mask, "Solved_Raw_Final"] = mapped_hs_sol.combine_first(df.loc[onl_mask, "Solved_Raw_Final"])
-            if hs_sg_col:
-                sg_map = dict(zip(hs_dedup["_key_u"], hs_dedup[hs_sg_col]))
-                df.loc[onl_mask, "Skill_Group_Hoss"] = df.loc[onl_mask, "WO_Key_U"].map(sg_map)
-            if hs_plat_col:
-                pl_map = dict(zip(hs_dedup["_key_u"], hs_dedup[hs_plat_col]))
-                df.loc[onl_mask, "Chat_Platform"] = df.loc[onl_mask, "WO_Key_U"].map(pl_map)
+                if hs_sat_col:
+                    sat_map = dict(zip(hs_dedup["_key_u"], hs_dedup["_sat_valid_raw"]))
+                    _merge_obj_col(df, onl_mask, "Sat_Raw_Final", df["WO_Key_U"], sat_map)
+                if hs_sol_col:
+                    sol_map = dict(zip(hs_dedup["_key_u"], hs_dedup["_sol_valid_raw"]))
+                    _merge_obj_col(df, onl_mask, "Solved_Raw_Final", df["WO_Key_U"], sol_map)
+                if hs_sg_col:
+                    sg_map = dict(zip(hs_dedup["_key_u"], hs_dedup[hs_sg_col]))
+                    _merge_obj_col(df, onl_mask, "Skill_Group_Hoss", df["WO_Key_U"], sg_map)
+                if hs_plat_col:
+                    pl_map = dict(zip(hs_dedup["_key_u"], hs_dedup[hs_plat_col]))
+                    _merge_obj_col(df, onl_mask, "Chat_Platform", df["WO_Key_U"], pl_map)
 
-    df["Sat_Score"] = df["Sat_Raw_Final"].apply(parse_rating_score)
-    df["Sat_Label"] = df["Sat_Score"].apply(score_to_label)
-    df["Solved_Cat"] = df["Solved_Raw_Final"].apply(classify_solved)
+    df["Sat_Score"] = pd.to_numeric([parse_rating_score(v) for v in df["Sat_Raw_Final"].tolist()], errors="coerce")
+    df["Sat_Label"] = [score_to_label(v) for v in df["Sat_Score"].tolist()]
+    df["Solved_Cat"] = [classify_solved(v) for v in df["Solved_Raw_Final"].tolist()]
     return df
 
 
@@ -461,7 +499,10 @@ def export_styled_excel(sheets_dict):
         if len(df) > 0:
             ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(df) + 1}"
         for c_idx, col_name in enumerate(cols, start=1):
-            wide_cols = ["Agent Name", "LOB", "Country", "Site", "Countries", "Skill_Group_Hoss", "WO_Key", "Chat_Platform", "Match_Source", "Voice_Source_Channel"]
+            wide_cols = [
+                "Agent Name", "LOB", "Country", "Site", "Countries",
+                "Skill_Group_Hoss", "WO_Key", "Chat_Platform", "Match_Source", "Voice_Source_Channel"
+            ]
             ws.column_dimensions[get_column_letter(c_idx)].width = 30 if col_name in wide_cols else 18
 
     buf = io.BytesIO()
@@ -639,7 +680,7 @@ def build_all_report_charts(
     unique_months = df_t["Month"].dropna().nunique()
     time_col = "Month" if unique_months > 1 else "Date_Str"
     if time_col == "Date_Str" and "Date_Str" not in df_t.columns:
-        df_t["Date_Str"] = pd.to_datetime(df_t["操作时间"], errors="coerce").dt.strftime("%m-%d")
+        df_t["Date_Str"] = pd.to_datetime(df_t["操作时间"], errors="coerce").dt.strftime("%Y-%m-%d")
     mp = pd.pivot_table(df_t, index=time_col, columns="Grp", values="Agent_ID_Upper", aggfunc="count", fill_value=0)
     fig, ax = plt.subplots(figsize=(6.1, 3.6))
     fig.patch.set_alpha(0.0); ax.set_facecolor("none")
@@ -695,8 +736,8 @@ def build_all_report_charts(
     hc_plot = hc_plot[(hc_plot["Rated_Sat"] > 0) | (hc_plot["Rated_Solved"] > 0)]
     if len(hc_plot) > 0:
         yh = np.arange(len(hc_plot))
-        h_nss = hc_plot["NSS_%"].fillna(0)
-        h_sol = hc_plot["Solved_%"].fillna(0)
+        h_nss = pd.to_numeric(hc_plot["NSS_%"], errors="coerce").fillna(0.0)
+        h_sol = pd.to_numeric(hc_plot["Solved_%"], errors="coerce").fillna(0.0)
         bh1 = ax.barh(yh + 0.18, h_nss, height=0.34, color="#E3063E", label="Hotline NSS %  [(5 − 3,2,1)/Total]", zorder=3)
         bh2 = ax.barh(yh - 0.18, h_sol, height=0.34, color="#1E293B", label="Solved Rate %", zorder=3)
         ax.set_yticks(yh)
@@ -722,8 +763,8 @@ def build_all_report_charts(
     oc_plot = oc_plot[(oc_plot["Rated_Sat"] > 0) | (oc_plot["Rated_Solved"] > 0)]
     if len(oc_plot) > 0:
         yo = np.arange(len(oc_plot))
-        o_csat = oc_plot["CSAT_%"].fillna(0)
-        o_sol = oc_plot["Solved_%"].fillna(0)
+        o_csat = pd.to_numeric(oc_plot["CSAT_%"], errors="coerce").fillna(0.0)
+        o_sol = pd.to_numeric(oc_plot["Solved_%"], errors="coerce").fillna(0.0)
         bo1 = ax.barh(yo + 0.18, o_csat, height=0.34, color="#2563EB", label="Online CSAT %  [(5 + 4)/Total]", zorder=3)
         bo2 = ax.barh(yo - 0.18, o_sol, height=0.34, color="#16A34A", label="Solved Rate %", zorder=3)
         ax.set_yticks(yo)
@@ -757,6 +798,8 @@ def build_all_report_charts(
             ax.text(r["Total Sends"] + max(max_tv, 1.0) * 0.03, i, f"{int(r['Total Sends'])} ({int(r['Active Agents'])}/{int(r['Team HC'])})",
                     va="center", ha="left", fontsize=8, fontweight="bold", color="#1E293B")
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, frameon=False, fontsize=8.5)
+    else:
+        ax.text(0.5, 0.5, "No active teams in selection", ha="center", va="center", color="#94A3B8", fontsize=10.5, transform=ax.transAxes)
     ax.set_title("video sends by team (hotline vs. online)", fontsize=10.8, color="#64748B", pad=12)
     ax.grid(axis="x", color="#E2E8F0", linewidth=0.8)
     for sp in ["top", "right", "left"]: ax.spines[sp].set_visible(False)
@@ -776,6 +819,8 @@ def build_all_report_charts(
             ax.text(r["Participation Rate (%)"] + 2.0, b.get_y() + b.get_height()/2,
                     f"{r['Participation Rate (%)']:.1f}% ({int(r['Active Agents'])}/{int(r['Team HC'])})",
                     va="center", ha="left", fontsize=7.8, fontweight="bold", color="#1E293B")
+    else:
+        ax.text(0.5, 0.5, "No teams selected", ha="center", va="center", color="#94A3B8", fontsize=10.5, transform=ax.transAxes)
     ax.set_title("team participation rate (% of team HC using videos)", fontsize=10.5, color="#64748B", pad=12)
     ax.grid(axis="x", color="#E2E8F0", linewidth=0.8)
     for sp in ["top", "right", "left"]: ax.spines[sp].set_visible(False)
@@ -796,6 +841,8 @@ def build_all_report_charts(
         for i, (_, r) in enumerate(top_ag.iterrows()):
             ax.text(r["Total Sends"] + max(max_av, 1.0) * 0.03, i, f"{int(r['Total Sends'])}", va="center", ha="left", fontsize=8.2, fontweight="bold", color="#1E293B")
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, frameon=False, fontsize=8.2)
+    else:
+        ax.text(0.5, 0.5, "No active agents in selection", ha="center", va="center", color="#94A3B8", fontsize=10.5, transform=ax.transAxes)
     ax.set_title("top 12 agents leaderboard (video sends by channel)", fontsize=10.5, color="#64748B", pad=12)
     ax.grid(axis="x", color="#E2E8F0", linewidth=0.8)
     for sp in ["top", "right", "left"]: ax.spines[sp].set_visible(False)
@@ -940,7 +987,7 @@ def generate_executive_pptx_bytes(
     total_teams_cnt = len(reg_teams_df)
     total_hc = int(reg_teams_df["Team HC"].sum())
     active_reg_agents = int(reg_teams_df["Active Agents"].sum())
-    total_active_agents = int(df_mea["Agent_ID_Upper"].nunique())
+    total_active_agents = int(agent_leader_df["Agent ID"].nunique()) if len(agent_leader_df) else 0
     top_team_row = reg_teams_df.iloc[0] if len(reg_teams_df) else None
     top_agent_row = agent_leader_df.iloc[0] if len(agent_leader_df) else None
     tot_dsat = hot_m["Score_2"] + hot_m["Score_1"] + onl_m["Score_2"] + onl_m["Score_1"]
@@ -993,7 +1040,7 @@ def generate_executive_pptx_bytes(
         [
             ("trophy", f"{len(df_mea)} MEA Tickets", f"Across {df_mea['Country_Norm'].nunique()} active MEA markets"),
             ("globe", f"{len(df_mea)/max(1, total_active_agents):.1f} Sends / Agent", "Average video tickets per active agent"),
-            ("target", f"{len(zero_usage_df)} Untapped Agents", "Roster agents with 0 video sends — coaching target")
+            ("target", f"{len(zero_usage_df)} Untapped Agents", "Selected customer-facing agents with 0 sends")
         ],
         "Ticket Trend: MEA vs. Top Markets", "Volume Trend", charts["monthly_trend"],
         "Top Video-Sharing Issue Categories (MEA)", "Top Drivers", charts["issues"],
@@ -1029,14 +1076,14 @@ def generate_executive_pptx_bytes(
         "Active Teams", f"{active_teams_cnt} / {total_teams_cnt} LOBs",
         "Roster Usage Rate", f"{active_reg_agents/max(1,total_hc)*100:.1f}% of HC",
         [
-            ("trophy", f"{active_teams_cnt} / {total_teams_cnt} Teams", "Registered LOBs actively sharing videos"),
-            ("globe", f"{active_reg_agents} / {total_hc} Agents", f"Overall roster participation rate: {active_reg_agents/max(1,total_hc)*100:.1f}%"),
+            ("trophy", f"{active_teams_cnt} / {total_teams_cnt} Teams", "Selected customer-facing LOBs sharing videos"),
+            ("globe", f"{active_reg_agents} / {total_hc} Agents", f"Customer-facing participation rate: {active_reg_agents/max(1,total_hc)*100:.1f}%"),
             ("target", f"Top Team: {top_team_row['LOB'] if top_team_row is not None else '-'}", f"{int(top_team_row['Total Sends']) if top_team_row is not None else 0} sends ({top_team_row['Participation Rate (%)'] if top_team_row is not None else 0:.1f}% part.)")
         ],
         "Video Sends by Team (Hotline vs. Online)", "Volume by LOB", charts["team_vol"],
         "Team Participation Rate (% of Headcount)", "HC Coverage", charts["team_part"],
         "Key Insight:",
-        f"{top_part_str} lead headcount participation, while {top_team_row['LOB'] if top_team_row is not None else 'top teams'} leads volume. Activating low-participation teams can multiply overall MEA sharing.",
+        f"{top_part_str} lead headcount participation, while {top_team_row['LOB'] if top_team_row is not None else 'top teams'} leads volume. Activating low-participation customer-facing teams can multiply MEA sharing.",
         "Team Tracking Live"
     )
 
@@ -1055,7 +1102,7 @@ def generate_executive_pptx_bytes(
         "Top 12 Agents Leaderboard (MEA)", "Top Agents", charts["top_agents"],
         "Customer Rating Distribution (Scores 5 to 1)", "Hotline vs Online", charts["rating_dist"],
         "Action Plan:",
-        "1) Recognize top video-sharing champions  •  2) Coach 0-usage agents per LOB  •  3) Track Hotline NSS & Online CSAT weekly alongside Feedback KPIs.",
+        "1) Recognize top video-sharing champions  •  2) Coach 0-usage customer-facing agents per LOB  •  3) Track Hotline NSS & Online CSAT weekly.",
         "Full Report Ready"
     )
 
@@ -1171,7 +1218,7 @@ def generate_video_pdf_bytes(
     story.append(PageBreak())
 
     # --- PAGE 3 ---
-    story.append(Paragraph("3. Team (LOB) Participation, Volume & Satisfaction Breakdown", sec_st))
+    story.append(Paragraph("3. Selected Teams (LOB) Participation, Volume & Satisfaction Breakdown", sec_st))
     img_row3 = Table([[_rl_img("team_vol", 385, 200), _rl_img("team_part", 385, 200)]], colWidths=[390, 390])
     img_row3.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
     story.append(img_row3)
@@ -1188,6 +1235,8 @@ def generate_video_pdf_bytes(
             _fmt_pct(r["Online CSAT (%)"], "-"),
             _fmt_pct(r["Solved Rate (%)"], "-"),
         ])
+    if len(tm_data) == 1:
+        tm_data.append(["No teams selected", "0", "0", "0.0%", "0", "0", "0", "0.0", "-", "-", "-"])
     t_tm = Table(tm_data, colWidths=[125, 52, 65, 52, 62, 52, 52, 58, 72, 72, 60], repeatRows=1)
     _style_tbl(t_tm, fs=7.2)
     story.append(t_tm)
@@ -1234,7 +1283,7 @@ def render_report(agents_df, hc_df):
         "**Complete Automated Video Operations Report:**  \n"
         "• **Global & MEA Benchmarking:** Dynamically compares supported **MEA countries** & **Cairo Sites** against individual overseas markets/sites.  \n"
         "• **Auto-Matched Satisfaction Engine:** Matches Video tickets (`工单号`) directly against the **Voice/Hotline Ticket Sheet** (`ON Number` → **NSS**) and **Chat/Online Sheet** (`Conversation ID` → **CSAT & FCR**).  \n"
-        "• **Full Team & Agent Analytics:** Matches **`Master_Roster_DB.xlsx`** to show Team Participation %, Agent Leaderboard, per-agent NSS/CSAT, and Zero-Usage Agents."
+        "• **Customer-Facing Team Filter:** Select which teams (LOBs) to include in Team HC, Participation %, and Zero-Usage Coaching lists (non-customer teams like QA & Training are excluded by default)."
     )
 
     col_u1, col_u2, col_u3 = st.columns(3)
@@ -1257,21 +1306,58 @@ def render_report(agents_df, hc_df):
             key="video_hoss_uploader"
         )
 
-    with st.expander("⚙️ Report Scope & Survey Filter Settings", expanded=False):
+    # Clean Roster & HC team names
+    agents_clean = agents_df.copy()
+    agents_clean["Consignee_U"] = agents_clean["Consignee"].astype(str).str.strip().str.upper()
+    agents_clean["Submitter LOB"] = agents_clean["Submitter LOB"].astype(str).str.strip()
+    hc_clean = hc_df.copy()
+    hc_clean["LOB"] = hc_clean["LOB"].astype(str).str.strip()
+
+    all_roster_lobs = sorted(list(set(
+        [x for x in hc_clean["LOB"].tolist() if x and x.lower() != "nan"]
+        + [x for x in agents_clean["Submitter LOB"].tolist() if x and x.lower() != "nan"]
+    )))
+    default_customer_lobs = [lob for lob in all_roster_lobs if not is_non_customer_facing_lob(lob)]
+    if not default_customer_lobs:
+        default_customer_lobs = all_roster_lobs
+
+    # ==========================================================================
+    # TEAM SELECTION & REPORT SCOPE SETTINGS
+    # ==========================================================================
+    with st.expander("👥 Team (LOB) Selection & Report Scope Settings (QA / Training Excluded by Default)", expanded=True):
+        selected_lobs = st.multiselect(
+            "Select Customer-Facing Teams (LOBs) to Include in Team Participation, HC & Zero-Usage Reports:",
+            options=all_roster_lobs,
+            default=default_customer_lobs,
+            key="video_selected_lobs",
+            help="Uncheck teams that do not handle customers (e.g. Quality Department, Training Department, Supervisors) so they are excluded from Team HC, Participation %, and Zero-Usage lists."
+        )
+        excluded_lobs = [l for l in all_roster_lobs if l not in selected_lobs]
+        hc_map_all = dict(zip(hc_clean["LOB"], hc_clean["Team HC"]))
+        sel_hc_total = sum(int(hc_map_all.get(l, 0)) for l in selected_lobs)
+        all_hc_total = sum(int(hc_map_all.get(l, 0)) for l in all_roster_lobs)
+        excl_txt = ", ".join(excluded_lobs) if excluded_lobs else "None"
+        st.caption(
+            f"✅ **Included:** {len(selected_lobs)}/{len(all_roster_lobs)} Teams ({sel_hc_total}/{all_hc_total} HC)  |  "
+            f"🚫 **Excluded:** {excl_txt}"
+        )
+
         c_set1, c_set2, c_set3 = st.columns([1.2, 1.2, 1])
         with c_set1:
             mea_countries = st.multiselect(
                 "Supported MEA Countries:",
                 options=sorted(list(set(COUNTRY_NORM_MAP.values()))),
-                default=DEFAULT_MEA_COUNTRIES
+                default=DEFAULT_MEA_COUNTRIES,
+                key="video_mea_countries"
             )
         with c_set2:
-            cairo_sites_str = st.text_input("Your Site Names (comma-separated):", value=", ".join(DEFAULT_CAIRO_SITES))
+            cairo_sites_str = st.text_input("Your Site Names (comma-separated):", value=", ".join(DEFAULT_CAIRO_SITES), key="video_cairo_sites")
             cairo_sites = [s.strip() for s in cairo_sites_str.split(",") if s.strip()]
         with c_set3:
             effective_only = st.checkbox(
-                "Effective Hotline Surveys Only (`Whether the Survey Is Effective = Y`)",
+                "Effective Hotline Surveys Only (`Effective = Y`)",
                 value=True,
+                key="video_effective_only",
                 help="When checked, Hotline surveys explicitly marked Effective = N are excluded from NSS/Solved calculations."
             )
 
@@ -1332,8 +1418,6 @@ def render_report(agents_df, hc_df):
     if src_msgs:
         st.success("✅ Auto-matched satisfaction data:  \n" + "  \n".join(src_msgs))
 
-    agents_clean = agents_df.copy()
-    agents_clean["Consignee_U"] = agents_clean["Consignee"].astype(str).str.strip().str.upper()
     roster_name_map = dict(zip(agents_clean["Consignee_U"], agents_clean["Submitter Name"]))
     roster_lob_map = dict(zip(agents_clean["Consignee_U"], agents_clean["Submitter LOB"]))
 
@@ -1347,11 +1431,11 @@ def render_report(agents_df, hc_df):
             new_rows = pd.DataFrame({
                 "Consignee": unmapped_ids,
                 "Submitter Name": ["" for _ in unmapped_ids],
-                "Submitter LOB": [hc_df["LOB"].iloc[0] if len(hc_df) > 0 else "Egypt Hotline" for _ in unmapped_ids]
+                "Submitter LOB": [selected_lobs[0] if selected_lobs else (all_roster_lobs[0] if all_roster_lobs else "Egypt Hotline") for _ in unmapped_ids]
             })
             edited_new = st.data_editor(
                 new_rows,
-                column_config={"Submitter LOB": st.column_config.SelectboxColumn("Submitter LOB", options=sorted(hc_df["LOB"].unique().tolist()))},
+                column_config={"Submitter LOB": st.column_config.SelectboxColumn("Submitter LOB", options=all_roster_lobs)},
                 use_container_width=True,
                 key="video_unmapped_editor"
             )
@@ -1363,7 +1447,7 @@ def render_report(agents_df, hc_df):
                     st.rerun()
 
     # ==========================================================================
-    # BUILD ALL ANALYTICS TABLES
+    # BUILD ALL ANALYTICS TABLES (RESPECTING SELECTED TEAMS)
     # ==========================================================================
     df_mea_hot = df_mea[df_mea["Channel"] == "Hotline"]
     df_mea_onl = df_mea[df_mea["Channel"] == "Online"]
@@ -1388,15 +1472,15 @@ def render_report(agents_df, hc_df):
     ] if c in df_mea.columns]
     rated_tickets_df = df_mea[df_mea["Sat_Score"].notna() | (df_mea["Solved_Cat"] != "No Response")][rated_cols].copy()
 
-    all_lobs = sorted(list(set(hc_df["LOB"].tolist() + [l for l in df_mea["LOB"].unique() if l != "Unassigned LOB"])))
+    # Team (LOB) Summary: ONLY selected teams (+ Unassigned LOB if unmapped active agents exist)
+    included_lobs_list = sorted(list(selected_lobs))
     if (df_mea["LOB"] == "Unassigned LOB").any():
-        all_lobs.append("Unassigned LOB")
-    hc_map = dict(zip(hc_df["LOB"], hc_df["Team HC"]))
+        included_lobs_list.append("Unassigned LOB")
 
     team_rows = []
-    for lob in all_lobs:
+    for lob in included_lobs_list:
         sub = df_mea[df_mea["LOB"] == lob]
-        hc = int(hc_map.get(lob, max(1, sub["Agent_ID_Upper"].nunique()))) if lob != "Unassigned LOB" else int(sub["Agent_ID_Upper"].nunique())
+        hc = int(hc_map_all.get(lob, max(1, sub["Agent_ID_Upper"].nunique()))) if lob != "Unassigned LOB" else int(sub["Agent_ID_Upper"].nunique())
         act_ag = int(sub["Agent_ID_Upper"].nunique())
         tot_sends = len(sub)
         sub_h = sub[sub["Channel"] == "Hotline"]
@@ -1420,10 +1504,14 @@ def render_report(agents_df, hc_df):
             "Online CSAT (%)": tm_o["CSAT_%"],
             "Solved Rate (%)": tm_all["Solved_%"],
         })
-    team_summary_df = pd.DataFrame(team_rows).sort_values(["Total Sends", "Participation Rate (%)"], ascending=[False, False])
+    team_summary_df = pd.DataFrame(team_rows).sort_values(["Total Sends", "Participation Rate (%)"], ascending=[False, False]) if team_rows else pd.DataFrame(
+        columns=["LOB", "Team HC", "Active Agents", "Zero-Usage Agents", "Participation Rate (%)", "Total Sends", "Hotline (Voice)", "Online (Non-Voice)", "Avg Sends / Active Agent", "Hotline Rated", "Hotline NSS (%)", "Online Rated", "Online CSAT (%)", "Solved Rate (%)"]
+    )
 
+    # Agent Leaderboard: filtered to selected teams (+ Unassigned LOB if present)
+    df_mea_teams = df_mea[df_mea["LOB"].isin(included_lobs_list)].copy()
     ag_rows = []
-    for (aid, aname, alob), grp in df_mea.groupby(["Agent_ID_Upper", "Agent Name", "LOB"]):
+    for (aid, aname, alob), grp in df_mea_teams.groupby(["Agent_ID_Upper", "Agent Name", "LOB"]):
         gh = grp[grp["Channel"] == "Hotline"]
         go = grp[grp["Channel"] == "Online"]
         am_h = calc_channel_satisfaction_metrics(gh, is_hotline=True)
@@ -1447,8 +1535,10 @@ def render_report(agents_df, hc_df):
         columns=["Agent ID", "Agent Name", "LOB", "Total Sends", "Hotline (Voice)", "Online (Non-Voice)", "Countries", "Hotline Rated", "Hotline NSS (%)", "Online Rated", "Online CSAT (%)", "Solved Rate (%)"]
     )
 
+    # Zero-Usage Roster Agents: ONLY from selected customer-facing teams!
     active_ids_set = set(df_mea["Agent_ID_Upper"].unique())
-    zero_usage_df = agents_clean[~agents_clean["Consignee_U"].isin(active_ids_set)][["Consignee", "Submitter Name", "Submitter LOB"]].rename(
+    agents_selected_roster = agents_clean[agents_clean["Submitter LOB"].isin(selected_lobs)]
+    zero_usage_df = agents_selected_roster[~agents_selected_roster["Consignee_U"].isin(active_ids_set)][["Consignee", "Submitter Name", "Submitter LOB"]].rename(
         columns={"Consignee": "Agent ID", "Submitter Name": "Agent Name", "Submitter LOB": "LOB"}
     ).sort_values(["LOB", "Agent Name"])
 
@@ -1465,7 +1555,7 @@ def render_report(agents_df, hc_df):
     k1.metric("MEA Total Sends", f"{mea_total}", f"{mea_total/max(1,total_ov)*100:.1f}% of Overseas")
     k2.metric("Cairo Sites Sends", f"{cairo_total}", f"{cairo_total/max(1,mea_total)*100:.1f}% of MEA")
     k3.metric("Active Teams (LOB)", f"{active_teams_cnt} / {len(reg_teams)}", f"{int(reg_teams['Active Agents'].sum())}/{int(reg_teams['Team HC'].sum())} HC")
-    k4.metric("Active MEA Agents", f"{df_mea['Agent_ID_Upper'].nunique()}", f"{len(zero_usage_df)} Roster @ 0 sends")
+    k4.metric("Active MEA Agents", f"{agent_leader_df['Agent ID'].nunique() if len(agent_leader_df) else 0}", f"{len(zero_usage_df)} Selected @ 0 sends")
     k5.metric("Hotline Voice NSS", _fmt_pct(hot_m["NSS_%"]), f"n={hot_m['Rated_Sat']}/{hot_m['Matched']} | Solved {_fmt_pct(hot_m['Solved_%'])}")
     k6.metric("Online Non-Voice CSAT", _fmt_pct(onl_m["CSAT_%"]), f"n={onl_m['Rated_Sat']}/{onl_m['Matched']} | Solved {_fmt_pct(onl_m['Solved_%'])}")
 
@@ -1489,7 +1579,7 @@ def render_report(agents_df, hc_df):
             fig_t = px.bar(
                 team_summary_df[team_summary_df["Total Sends"] > 0],
                 x="LOB", y=["Hotline (Voice)", "Online (Non-Voice)"],
-                barmode="stack", title="Video Sends by Team (Hotline vs. Online)",
+                barmode="stack", title="Video Sends by Selected Team (Hotline vs. Online)",
                 color_discrete_sequence=["#E3063E", "#2563EB"]
             )
             st.plotly_chart(fig_t, use_container_width=True)
@@ -1502,19 +1592,19 @@ def render_report(agents_df, hc_df):
             )
             st.plotly_chart(fig_p, use_container_width=True)
 
-        st.markdown("##### Complete Team (LOB) Summary Table (Includes NSS, CSAT & Solved %)")
+        st.markdown("##### Selected Customer-Facing Teams Summary Table (Includes NSS, CSAT & Solved %)")
         st.dataframe(team_summary_df, use_container_width=True, hide_index=True)
 
         st.markdown("##### Agent Leaderboard & Team Drill-Down")
-        sel_team = st.selectbox("Filter by Team (LOB):", options=["All Teams"] + sorted(all_lobs), key="vid_team_filter")
+        sel_team = st.selectbox("Filter by Team (LOB):", options=["All Selected Teams"] + included_lobs_list, key="vid_team_filter")
         col_ag1, col_ag2 = st.columns([2.2, 1])
         with col_ag1:
             st.markdown("**Active Agents Who Shared Videos:**")
-            f_ag = agent_leader_df if sel_team == "All Teams" else agent_leader_df[agent_leader_df["LOB"] == sel_team]
+            f_ag = agent_leader_df if sel_team == "All Selected Teams" else agent_leader_df[agent_leader_df["LOB"] == sel_team]
             st.dataframe(f_ag, use_container_width=True, hide_index=True)
         with col_ag2:
-            st.markdown("**Roster Agents With 0 Video Sends:**")
-            f_zero = zero_usage_df if sel_team == "All Teams" else zero_usage_df[zero_usage_df["LOB"] == sel_team]
+            st.markdown("**Selected Roster Agents With 0 Video Sends:**")
+            f_zero = zero_usage_df if sel_team == "All Selected Teams" else zero_usage_df[zero_usage_df["LOB"] == sel_team]
             st.dataframe(f_zero, use_container_width=True, hide_index=True)
 
     with t2:
@@ -1610,8 +1700,10 @@ def render_report(agents_df, hc_df):
         {"Metric": f"MEA Supported ({len(mea_countries)} Countries) Sends", "Value": mea_total},
         {"Metric": f"Cairo Sites ({' + '.join(cairo_sites)}) Sends", "Value": cairo_total},
         {"Metric": "MEA Detail Log Tickets", "Value": len(df_mea)},
+        {"Metric": "Selected Customer-Facing Teams", "Value": f"{len(reg_teams)} Teams ({int(reg_teams['Team HC'].sum())} HC)"},
+        {"Metric": "Excluded Non-Customer Teams", "Value": excl_txt},
         {"Metric": "Active Teams (LOB)", "Value": f"{active_teams_cnt} / {len(reg_teams)}"},
-        {"Metric": "Active Agents (MEA)", "Value": int(df_mea["Agent_ID_Upper"].nunique())},
+        {"Metric": "Active Agents (Selected Teams)", "Value": int(agent_leader_df["Agent ID"].nunique()) if len(agent_leader_df) else 0},
         {"Metric": "Hotline (Voice) Matched / Total", "Value": f"{hot_m['Matched']} / {hot_m['Total_Tickets']}"},
         {"Metric": "Hotline (Voice) NSS %", "Value": f"{_fmt_pct(hot_m['NSS_%'])} (5:{hot_m['Score_5']}, 4:{hot_m['Score_4']}, 3-1:{hot_m['Score_321']}, n={hot_m['Rated_Sat']})"},
         {"Metric": "Hotline (Voice) Solved %", "Value": f"{_fmt_pct(hot_m['Solved_%'])} ({hot_m['Solved_Yes']}/{hot_m['Rated_Solved']})"},
